@@ -1495,6 +1495,7 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
             image = &texture_cache.GetImage(image_id);
         }
         const u64 uploaded_before = Diag::C::tc_refresh_bytes.load(std::memory_order_relaxed);
+        VideoCore::Perf::upload_context = "colour target";
         texture_cache.UpdateImage(image_id);
         runtime.SetBackingSamples(image, key.color_samples[cb]);
         const auto& image_view = texture_cache.FindRenderTarget(image_id, desc);

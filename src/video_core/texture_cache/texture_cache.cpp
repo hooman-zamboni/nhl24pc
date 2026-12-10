@@ -140,6 +140,7 @@ void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
         image.hash = XXH3_64bits(addr, image.info.guest_size);
     }
     image.flags |= ImageFlagBits::MaybeCpuDirty;
+    image.diag_dirty_sources |= 32;
     UntrackImage(image_id);
 }
 
@@ -197,9 +198,11 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size, bool from_cp) {
                 image.cp_written = true;
                 image.streamed = false;
                 image.flags |= ImageFlagBits::CpuDirty;
+                image.diag_dirty_sources |= 4;
                 continue;
             }
             image.flags |= ImageFlagBits::CpuDirty;
+            image.diag_dirty_sources |= 2;
             UntrackImage(image_id);
             ++image.cpu_fault_count;
             {
@@ -266,6 +269,9 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
         }
         Diag::C::tc_gpu_inval.fetch_add(1, std::memory_order_relaxed);
         image.flags |= ImageFlagBits::GpuDirty;
+        image.diag_dirty_sources |= 8;
+        image.diag_gpu_source = VideoCore::Perf::inval_source;
+        image.diag_gpu_size = max_size;
     });
 }
 
@@ -352,6 +358,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
         if (new_info.num_samples == 1 &&
             (new_info.resources.layers > cache_image.info.resources.layers ||
              new_info.resources.levels > cache_image.info.resources.levels)) {
+            VideoCore::Perf::upload_context = "overlap resolve";
             RefreshImage(new_image);
         }
         new_image.flags &= ~ImageFlagBits::Dirty;
@@ -786,6 +793,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     auto& src_image = slot_images[image_id];
     auto& new_image = slot_images[new_image_id];
 
+    VideoCore::Perf::upload_context = "expand";
     RefreshImage(new_image);
     runtime.CopyImage(&src_image, &new_image);
 
@@ -947,6 +955,7 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
             download_images.emplace(image_id);
         }
     }
+    VideoCore::Perf::upload_context = desc.type == BindingType::Storage ? "storage" : "texture";
     UpdateImage(image_id);
     return image.FindView(desc.view_info);
 }
@@ -959,6 +968,7 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
         download_images.emplace(image_id);
     }
     image.usage.render_target = 1u;
+    VideoCore::Perf::upload_context = "colour target";
     UpdateImage(image_id);
 
     // Register meta data for this color buffer
@@ -977,6 +987,7 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
     Image& image = slot_images[image_id];
     image.flags |= ImageFlagBits::GpuModified;
     image.usage.depth_target = 1u;
+    VideoCore::Perf::upload_context = "depth target";
     UpdateImage(image_id);
 
     // Register meta data for this depth buffer
@@ -1057,6 +1068,7 @@ void TextureCache::DumpImage(ImageId image_id) {
 }
 
 void TextureCache::RefreshImage(Image& image) {
+    const char* context = std::exchange(VideoCore::Perf::upload_context, "other");
     if (False(image.flags & ImageFlagBits::Dirty) || image.info.num_samples > 1) {
         return;
     }
@@ -1142,7 +1154,22 @@ void TextureCache::RefreshImage(Image& image) {
 
     Diag::C::tc_refresh.fetch_add(1, std::memory_order_relaxed);
     Diag::C::tc_refresh_bytes.fetch_add(image.info.guest_size, std::memory_order_relaxed);
-    if (image.info.guest_size >= 1_MB) {
+    const u32 dirty_sources = std::exchange(image.diag_dirty_sources, 0u);
+    if (image.info.guest_size >= 1_MB && Diag::Enabled()) {
+        std::string sources;
+        constexpr std::array<const char*, 6> source_names = {"new",       "cpu-write", "cp-write",
+                                                             "gpu-write", "streamed",  "maybe-cpu"};
+        for (u32 i = 0; i < source_names.size(); ++i) {
+            if (dirty_sources & (1u << i)) {
+                sources += sources.empty() ? source_names[i] : std::string("+") + source_names[i];
+            }
+        }
+        if (dirty_sources & 8) {
+            sources +=
+                fmt::format(" ({} {} KB)", image.diag_gpu_source ? image.diag_gpu_source : "?",
+                            image.diag_gpu_size >> 10);
+        }
+        Diag::Eventf("upload", "for {}, dirty by {}", context, sources.empty() ? "?" : sources);
         Diag::Eventf(
             "upload",
             "f{} {}x{} {} mips {} layers {} @ {:#x}: {} KB, rt {} depth {} "

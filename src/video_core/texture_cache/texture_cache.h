@@ -157,6 +157,7 @@ public:
             if (image.streamed_refresh_frame != frame) {
                 image.streamed_refresh_frame = frame;
                 image.flags |= ImageFlagBits::CpuDirty;
+                image.diag_dirty_sources |= 16;
             }
         } else {
             TrackImage(image_id);

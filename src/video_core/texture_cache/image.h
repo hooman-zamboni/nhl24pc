@@ -164,6 +164,11 @@ public:
     bool cp_written{};              ///< filled by WRITE_DATA inside the command stream
     bool streamed{};
     u64 streamed_refresh_frame{~u64{0}};
+    /// nhlport diagnostics: what made the next upload necessary (bits: 1 new image, 2 CPU write,
+    /// 4 command stream write, 8 GPU write, 16 streamed, 32 maybe written) and the last GPU write.
+    u32 diag_dirty_sources{1};
+    const char* diag_gpu_source{};
+    u64 diag_gpu_size{};
 
     struct {
         u32 texture : 1;

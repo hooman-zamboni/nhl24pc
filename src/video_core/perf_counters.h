@@ -73,6 +73,8 @@ inline thread_local u32 last_free_reason = 0xffffffffu; ///< FreeReason noted be
 inline thread_local const void* current_request = nullptr; ///< ImageInfo* being resolved (trace)
 inline thread_local u32 current_binding = 0xffffffffu;    ///< BindingType being resolved (trace)
 inline thread_local const char* inval_source = "?";     ///< who invalidates images from the GPU (trace)
+inline thread_local const char* upload_context =
+    "other"; ///< what the image being uploaded is for (diag)
 inline std::atomic<u64> draw_index{0};                   ///< draws+dispatches logged so far (trace)
 
 /// Why the texture cache freed an image (per-frame trace).
