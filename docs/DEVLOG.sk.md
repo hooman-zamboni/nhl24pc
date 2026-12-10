@@ -1,5 +1,102 @@
 # NHL_PC – natívny PC port NHL 24 (PS4, CUSA37933)
 
+## v0.9.5: natívny Linux build, AppImage a Linux launcher (2026-11-25, PR #27)
+
+Komunitný pull request #27 (lilrags16), prenesený na main cez rebase (konflikty len v README,
+vyriešené v prospech aktuálnych poznámok k vydaniam). PR #34 (hooman-zamboni, len CI job s AppImage
+a dva skripty) bol zavretý ako nahradený – oba pridávali job `linux` do toho istého workflow.
+
+- Emulátor: `Common::FS::GetExecutableDirectory()` (priečinok `user` a hra sa hľadajú vedľa exe, nie
+  v pracovnom priečinku; na Linuxe `NHLPORT_USER_DIR`), POSIX `AddressSpace::Unmap` bez zlučovania
+  voľných oblastí a s `MAP_NORESERVE`, časové pásmo/letný čas zo systému (`posix_gettimeofday`,
+  `sceKernelConvertUtcToLocaltime`, `sceRtc*`, `sceSystemServiceParamGetInt`) – tieto časti sa zhodujú
+  s aktuálnym upstream shadPS4. Diagnostika (`diag_log.cpp`) číta na Linuxe `/proc`. Náhrady
+  `std::ranges::contains`/`to` kvôli libstdc++.
+- Linux nástroje v `docs/linux/`: `nhl24-linux.py` (CLI: install, play, status), `nhl24-launcher.py`
+  (Tk, EN/RU), `make-linux-repack.sh` (tar.gz), `make-linux-appimage.sh` + `appimage/AppRun`
+  (AppImage s vlastným Pythonom/Tk; dáta v `~/.local/share/nhl24pc`, nástroje pripnuté na verzie
+  s kontrolou SHA-256).
+- CI (`.github/workflows/build.yml`): job `linux` (Ubuntu 24.04, Clang 19) vyrába archív aj AppImage
+  a testuje ich; pridané spustenie launchera z oboch balíkov pod Xvfb (musí bežať až do timeoutu).
+  Job `windows` používa clang-cl z Visual Studia: predinštalovaný LLVM 20 runnera odmietala
+  štandardná knižnica MSVC 14.52 (`STL1000: expected Clang 22 or newer`), job padal od v0.9.3b.
+- Linux balíky vo vydaní pochádzajú z CI behu nad release commitom, Windows balík z lokálneho buildu.
+
+Overenie: Windows build so zmenami štartuje a kreslí menu (RTX 5060, 12 behov; prvé dva behy
+čerstvo zostaveného exe za 75 s nevykreslili snímku, ďalších desať áno – príčina nezistená,
+podozrenie na kontrolu nového súboru vo Windows). Linux: build a testy balíkov v CI; hranie overil
+autor PR na Fedore, na tomto PC sa Linux verzia nespúšťala.
+
+## v0.9.4: Intel Arc – pruhy v UI, readbacky na kopírovacom engine, prebudovanie cache (2026-11-25, PR #33)
+
+Komunitný pull request #33 (hooman-zamboni, testované na Arc B390 v OneXPlayer 3, ovládač 101.9150),
+šesť commitov prenesených na main:
+
+- `LowerWave64BallotPass`: pri `Profile::needs_shuffle_lowering` (ovládač
+  `eIntelProprietaryWindows`) sa `ShuffleXor` v compute shaderoch nahrádza zápisom do zdieľanej pamäte,
+  bariérou a čítaním hodnoty partnera (`invocation_index ^ maska`). Maska pokrytia UI sa v hre skladá
+  xor redukciou cez 32 lanes a krok xor-16 ovládač Intel medzi polovicami nespojí – horná polovica
+  každého slova masky ostávala nulová (zvislé pruhy po 64 px).
+- `Instance::ComputeSubgroupSize` / `IsComputeSubgroupSizeControlNeeded`: compute pipeline dostane
+  `requiredSubgroupSize`, keď ovládač môže veľkosť subgroup meniť (min != max); profil shaderov
+  používa tú istú hodnotu.
+- `signals.cpp`: C++ výnimka (0xE06D7363) vo vektorovom handleri vracia `EXCEPTION_CONTINUE_SEARCH`,
+  takže výnimky, ktoré si host kód (ovládač Intel) sám zachytí, už nespustia `Emulator::Shutdown`.
+- Readbacky: cesta s vlastným submitom (čaká len na submit, ktorý dáta zapísal) platí aj bez druhého
+  radu v grafickej rodine; pri jednom rade sa kópie púšťajú na rodine radov len s transferom, prípadne
+  s compute (`transfer_queue_family_index`), buffery sú vtedy `eConcurrent` medzi oboma rodinami.
+  `NHLPORT_NO_COPY_ENGINE=1` vracia grafický rad, `NHLPORT_READBACK_DRAIN=1` pôvodný `Finish()`.
+- Cache pipeline: pri inom `Shader::Profile` (veľkosť alebo obsah) sa `DataBase::Reset()` zmaže a
+  založí nanovo; predtým sa cache zavrela a nič nové sa neukladalo. `ShaderBinaryVersion` 8 → 9,
+  takže každý používateľ si shadery po aktualizácii raz skompiluje znova.
+
+Na NVIDIA (dva rady v grafickej rodine, subgroup 32 pevne) sa cesty nemenia. Overenie na RTX 5060
+(110 s, úvod a titulná obrazovka, bez zápasu): 60,0 fps, 99 % 17,5 ms, žiadne varovania; stará cache
+(104 MB) sa pri prvom štarte zmazala a založila nová. AMD a samostatné karty Intel Arc testované
+neboli.
+
+## v0.9.3c: launcher sa škáluje podľa DPI (2026-11-25, issue #40)
+
+Launcher mal rozloženie v pixeloch pre 1180x885 pri 96 DPI a neoznamoval Windows žiadnu DPI
+podporu. Keď proces bežal ako DPI-aware (snímka v issue #40: 4K pri 200 %), písma zadané v bodoch
+narástli, ale okno a ovládacie prvky ostali v pôvodných pixeloch. Nová trieda `Ui`
+(`launcher/Launcher.cs`): `SetProcessDPIAware()` pred vytvorením okna, jeden faktor
+`Scale = min(DPI/96, čo sa zmestí na pracovnú plochu)` (najmenej 0,5), ktorým sa cez
+`Control.Scale` násobí rozloženie a cez `Ui.Px` vlastné kreslenie (nadpisy sekcií, zaškrtávacie
+riadky, posuvník, značky na obrázku ovládača, šírky stĺpcov). Písma sa tvoria cez `Ui.SegoeUi`
+s veľkosťou `body * Scale / (DPI/96)`, takže sedia s rozložením aj vtedy, keď sa okno kvôli malej
+obrazovke zmenší pod mierku systému. Pri 100 % a dostatočne veľkej obrazovke je faktor 1 a nič sa
+nemení.
+
+Overenie: zostavenie cez `launcheruild_launcher.ps1`; testovacie zostavenie s vynútenou mierkou
+dalo klientsku plochu 826x620 pri 0,7. Vizuálne pri mierke nad 100 % overené nebolo (Smart App
+Control na vývojovom PC blokoval ďalšie spustenia testovacích zostavení).
+
+Issues #37 a #41 (NHL Threes, pád `Readback submit failed: ErrorDeviceLost`, zamrznutia): podľa logu
+z #41 sa grafický submit nedokončil do 2 s (graphics tick 77239, known 77237), Windows zariadenie
+resetol (TDR) a readback je len prvé miesto, kde sa strata zariadenia prejaví. Varovania pred pádom
+(`SanitizeCopyLayers`, `depth-recreate`, `FindImageFromRange`) sú aj v behoch bez pádu. Príčina
+je otvorená; reprodukcia podľa hlásení: NHL Threes, posledná aréna (so snehuliakom), RTX 5060/5070 Ti.
+
+## v0.9.3b: uvoľnenie obrazov texture cache pri unmape v GPU vlákne (2026-11-18, PR #38)
+
+Komunitný pull request #38 (hooman-zamboni, súvisí s issue #19). `Rasterizer::UnmapMemory` beží vo
+vlákne hry, ktoré pamäť unmapuje alebo decommituje (`MemoryManager::UnmapMemory`, `PoolDecommit`,
+`Free`, ...). `TextureCache::UnmapMemory` tam volalo `FreeImage`, teda odregistrovanie z page table,
+mazanie metadát a odložené zmazanie, súbežne s GPU vláknom nad tými istými štruktúrami. Texture
+cache nemá globálny mutex (upstream #5219 ho odstránil). Následky: „Trying to unregister an already
+unregistered image“ a krátko chýbajúce textúry (čierne/biele štvorce). Unmap texture cache teraz
+ide cez `Liverpool::SendCommand<true>` a vlákno hry počká, rovnako ako readbacky buffer cache.
+
+Deadlock nehrozí: volajúci počas skorého GPU unmapu držia len `unmap_mutex` (nie `mutex`) a GPU
+vlákno `unmap_mutex` neberie; príkazy obsluhuje `ProcessCommands` aj medzi PM4 paketmi.
+
+Meranie (Ryzen 5 4500 + RTX 5060, celý zápas, 273 s, 4428 uvoľnení obrazov kvôli unmapu): bez pádu
+a bez varovaní. Scéna 1920x1080: 99 % 34,5 ms, > 50 ms 0,4 % (staršie behy v0.9.3 `logs\fliprate-on*`:
+99 % 50–67 ms, > 50 ms 1,1–1,4 %); 2048x1024: 99 % 100,6 ms (99–116 ms). Spomalenie unmapom sa
+neprejavilo. Pozor pri testoch: s argumentami (`-g ...`) sa nenačíta `user\patches\nhl24.xml`
+a hra s update 1.60 zamrzne pri prvom buly (issue #6); spúšťať bez argumentov z priečinka `build\`.
+
 ## v0.9.3a: 60 fps v menu a prestrihoch (2026-11-17, issue #22)
 
 Hra si sama prepína `sceVideoOutSetFlipRate`: 1 (30 Hz) v menu a prestrihoch, 0 (60 Hz) v zápase.
