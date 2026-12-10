@@ -499,6 +499,11 @@ public:
         return supports_memory_budget;
     }
 
+    /// Returns true when VK_EXT_hdr_metadata is supported.
+    bool IsHdrMetadataSupported() const {
+        return hdr_metadata;
+    }
+
     /// Returns the amount of memory used.
     [[nodiscard]] u64 GetDeviceMemoryUsage() const;
 
@@ -591,6 +596,7 @@ private:
     bool image_view_min_lod{};
     bool shader_clock{};
     bool supports_memory_budget{};
+    bool hdr_metadata{};
     bool supports_block_texel_view{};
     u64 total_memory_budget{};
     std::vector<size_t> valid_heaps;
