@@ -1142,6 +1142,19 @@ void TextureCache::RefreshImage(Image& image) {
 
     Diag::C::tc_refresh.fetch_add(1, std::memory_order_relaxed);
     Diag::C::tc_refresh_bytes.fetch_add(image.info.guest_size, std::memory_order_relaxed);
+    if (image.info.guest_size >= 1_MB) {
+        Diag::Eventf(
+            "upload",
+            "f{} {}x{} {} mips {} layers {} @ {:#x}: {} KB, rt {} depth {} "
+            "flags {:#x} from {}",
+            VideoCore::Perf::gpu_frame.load(std::memory_order_relaxed), image.info.size.width,
+            image.info.size.height, vk::to_string(image.info.pixel_format), num_mips, num_layers,
+            image.info.guest_address, image.info.guest_size >> 10, u32(image.usage.render_target),
+            u32(image.usage.depth_target), u32(image.flags),
+            buffer_cache.IsRegionGpuModified(image.info.guest_address, image.info.guest_size)
+                ? "gpu-written memory"
+                : "guest memory");
+    }
     runtime.UploadImage(&image, buffer, image_copies);
 }
 

@@ -1494,15 +1494,24 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
             image_id = bound_images.emplace_back(texture_cache.FindImage(desc));
             image = &texture_cache.GetImage(image_id);
         }
+        const u64 uploaded_before = Diag::C::tc_refresh_bytes.load(std::memory_order_relaxed);
         texture_cache.UpdateImage(image_id);
         runtime.SetBackingSamples(image, key.color_samples[cb]);
         const auto& image_view = texture_cache.FindRenderTarget(image_id, desc);
+        const u64 uploaded =
+            Diag::C::tc_refresh_bytes.load(std::memory_order_relaxed) - uploaded_before;
         const auto slice = image_view.info.range.base.layer;
         const auto mip = image_view.info.range.base.level;
 
         const auto& col_buf = regs.color_buffers[cb];
         const bool is_clear = texture_cache.IsMetaCleared(col_buf.CmaskAddress(), slice);
         texture_cache.TouchMeta(col_buf.CmaskAddress(), slice, false);
+        if (uploaded != 0) {
+            Diag::Eventf("upload", "colour target {}x{} {} @ {:#x}: {} KB uploaded, {}",
+                         image->info.size.width, image->info.size.height,
+                         vk::to_string(image->info.pixel_format), image->info.guest_address,
+                         uploaded >> 10, is_clear ? "cleared by this pass" : "kept");
+        }
 
         if (image->binding.is_bound) {
             ASSERT_MSG(!image->binding.force_general,
@@ -1546,8 +1555,11 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
     if (auto image_id = db_desc.image_id; image_id) {
         auto& desc = db_desc.desc;
         const auto htile_address = regs.depth_htile_data_base.GetAddress();
+        const u64 uploaded_before = Diag::C::tc_refresh_bytes.load(std::memory_order_relaxed);
         const auto& image_view = texture_cache.FindDepthTarget(image_id, desc);
         auto& image = texture_cache.GetImage(image_id);
+        const u64 uploaded =
+            Diag::C::tc_refresh_bytes.load(std::memory_order_relaxed) - uploaded_before;
 
         const auto slice = image_view.info.range.base.layer;
         const bool is_depth_clear =
@@ -1556,6 +1568,15 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
             texture_cache.IsMetaCleared(htile_address, slice);
         const bool is_stencil_clear = regs.depth_render_control.stencil_clear_enable;
         texture_cache.TouchMeta(htile_address, slice, false);
+        if (uploaded != 0) {
+            Diag::Eventf("upload", "depth target {}x{} {} @ {:#x}: {} KB uploaded, {}{}",
+                         image.info.size.width, image.info.size.height,
+                         vk::to_string(image.info.pixel_format), image.info.guest_address,
+                         uploaded >> 10, is_depth_clear ? "depth cleared by this pass" : "kept",
+                         image.info.props.has_stencil
+                             ? (is_stencil_clear ? ", stencil cleared" : ", stencil kept")
+                             : "");
+        }
         ASSERT(desc.view_info.range.extent.levels == 1 && !image.binding.needs_rebind);
 
         const bool has_stencil = image.info.props.has_stencil;
