@@ -928,18 +928,9 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
                              match.pixel_format == info.pixel_format && match.type == info.type &&
                              match.exact_fmt == exact_fmt;
 
-    // nhlport diagnostics: also run the full search for remembered matches, use its result and
-    // log any disagreement. NHLPORT_MATCH_CHECK=0 turns the check off.
-    static const bool check_matches = [] {
-        const char* env = std::getenv("NHLPORT_MATCH_CHECK");
-        return !(env && env[0] == '0');
-    }();
-    const bool verify = match_valid && check_matches && Diag::Enabled();
-    const ImageId remembered = match_valid ? match.image_id : ImageId{};
-
     SmallVector<ImageId, 8> image_ids;
     u32 diag_recycled = 0;
-    if (!match_valid || verify) {
+    if (!match_valid) {
         ForEachImageInRegion(
             info.guest_address, info.guest_size, [&](ImageId image_id, Image& image) {
                 image_ids.push_back(image_id);
@@ -947,7 +938,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
             });
     }
 
-    ImageId image_id = match_valid && !verify ? match.image_id : ImageId{};
+    ImageId image_id = match_valid ? match.image_id : ImageId{};
     u32 num_exact = 0;
 
     // Check for a perfect match first
@@ -991,32 +982,6 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         }
         image_id = cache_id;
         ++num_exact;
-    }
-    if (verify) {
-        static u64 verified = 0;
-        static u64 mismatched = 0;
-        ++verified;
-        if (image_id != remembered || num_exact != 1) {
-            ++mismatched;
-            if (mismatched <= 200 || mismatched % 1000 == 0) {
-                const auto& r = slot_images[remembered];
-                LOG_INFO(
-                    Render,
-                    "match check #{}: remembered image {} ({}x{} {} @ {:#x} size {:#x}, {}) "
-                    "but the search found {} with {} exact matches among {} candidates, "
-                    "for binding {} {}x{} {} @ {:#x} size {:#x}",
-                    mismatched, remembered.index, r.info.size.width, r.info.size.height,
-                    vk::to_string(r.info.pixel_format), r.info.guest_address, r.info.guest_size,
-                    True(r.flags & ImageFlagBits::Registered) ? "registered" : "not registered",
-                    image_id ? static_cast<s64>(image_id.index) : -1, num_exact, image_ids.size(),
-                    static_cast<u32>(desc.type), info.size.width, info.size.height,
-                    vk::to_string(info.pixel_format), info.guest_address, info.guest_size);
-            }
-        }
-        if (verified % 200000 == 0) {
-            LOG_INFO(Render, "match check: {} remembered matches verified, {} disagreed", verified,
-                     mismatched);
-        }
     }
     if (num_exact == 1) {
         match = {
