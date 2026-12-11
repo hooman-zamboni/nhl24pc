@@ -914,6 +914,9 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
 ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     const auto& info = desc.info;
     ASSERT(info.guest_address != 0);
+    auto& stats = VideoCore::Perf::lookup_stats;
+    VideoCore::Perf::ScopedNs find_time{stats.find_ns};
+    ++stats.find_calls[std::min<u32>(static_cast<u32>(desc.type), 4)];
 
     SmallVector<ImageId, 8> image_ids;
     u32 diag_recycled = 0;
@@ -924,23 +927,34 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
 
     ImageId image_id{};
 
+    stats.candidates += image_ids.size();
+    stats.candidates_max = std::max<u64>(stats.candidates_max, image_ids.size());
+
     // Check for a perfect match first
     for (const auto& cache_id : image_ids) {
         auto& cache_image = slot_images[cache_id];
         if (cache_image.info.guest_address != info.guest_address) {
+            ++stats.other_address;
             continue;
         }
         if (cache_image.info.guest_size != info.guest_size) {
+            ++stats.miss_guest_size;
             continue;
         }
         if (cache_image.info.size != info.size) {
+            ++stats.miss_size;
             continue;
         }
-        if (!IsVulkanFormatCompatible(cache_image.info.pixel_format, info.pixel_format) ||
-            (cache_image.info.type != info.type && info.size != Extent3D{1, 1, 1})) {
+        if (!IsVulkanFormatCompatible(cache_image.info.pixel_format, info.pixel_format)) {
+            ++stats.miss_format;
+            continue;
+        }
+        if (cache_image.info.type != info.type && info.size != Extent3D{1, 1, 1}) {
+            ++stats.miss_type;
             continue;
         }
         if (exact_fmt && info.pixel_format != cache_image.info.pixel_format) {
+            ++stats.miss_exact_fmt;
             continue;
         }
         if (image_id) {
@@ -969,7 +983,10 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     // Try to resolve overlaps (if any)
     int view_mip{-1};
     int view_slice{-1};
-    if (!image_id) {
+    if (image_id) {
+        ++stats.find_exact;
+    } else {
+        VideoCore::Perf::ScopedNs overlap_time{stats.overlap_ns};
         for (const auto& cache_id : image_ids) {
             view_mip = -1;
             view_slice = -1;
@@ -983,6 +1000,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
                 view_slice = overlap_view_slice;
             }
         }
+        stats.find_via_overlap += image_id ? 1 : 0;
     }
 
     if (image_id) {
@@ -1000,6 +1018,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     }
     // Create and register a new image
     if (!image_id) {
+        ++stats.find_new;
         RememberMips(info);
         ImageInfo new_info = info;
         if (desc.type == BindingType::Texture || desc.type == BindingType::Storage) {

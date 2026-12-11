@@ -214,6 +214,9 @@ vk::ClearValue Rasterizer::ColorClearValue(const AmdGpu::ColorBuffer& col_buf) c
 
 void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     RENDERER_TRACE;
+    VideoCore::Perf::ReportLookupStats();
+    VideoCore::Perf::ScopedNs draw_time{VideoCore::Perf::lookup_stats.draw_ns};
+    ++VideoCore::Perf::lookup_stats.draws;
 
     scheduler.PopPendingOperations();
 
@@ -229,12 +232,18 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
         return;
     }
 
-    PrepareRenderState(pipeline);
+    {
+        VideoCore::Perf::ScopedNs prepare_time{VideoCore::Perf::lookup_stats.prepare_ns};
+        PrepareRenderState(pipeline);
+    }
     if (!BindResources(pipeline)) {
         VideoCore::Perf::draw_skip_bind.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    const auto state = BeginRendering(pipeline);
+    const auto state = [&] {
+        VideoCore::Perf::ScopedNs begin_time{VideoCore::Perf::lookup_stats.begin_ns};
+        return BeginRendering(pipeline);
+    }();
 
     BindVertexBuffers(pipeline);
     if (is_indexed) {
@@ -513,7 +522,11 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
         }
         set_writes.resize(set_writes.size() + stage->buffers.size() + stage->images.size() +
                           stage->samplers.size());
-        BindBuffers(*stage, binding, push_data);
+        {
+            VideoCore::Perf::ScopedNs buffers_time{VideoCore::Perf::lookup_stats.buffers_ns};
+            BindBuffers(*stage, binding, push_data);
+        }
+        VideoCore::Perf::ScopedNs textures_time{VideoCore::Perf::lookup_stats.textures_ns};
         BindTextures(*stage, binding);
         uses_dma |= stage->uses_dma;
     }
