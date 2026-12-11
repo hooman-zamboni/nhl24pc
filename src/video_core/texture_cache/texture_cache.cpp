@@ -787,55 +787,65 @@ void TextureCache::RememberStaleMemory(Image& image) {
     if (!enabled || !image.SafeToDownload()) {
         return;
     }
-    // Whole pages only: a page shared with other data must not be watched, or every write to
-    // that data would fault.
-    const VAddr begin = PageManager::GetNextPageAddr(image.info.guest_address - 1);
-    const VAddr end = PageManager::GetPageAddr(image.info.guest_address + image.info.guest_size);
-    if (begin >= end) {
-        return;
-    }
-    const auto pages = boost::icl::interval<VAddr>::right_open(begin, end);
+    using Interval = boost::icl::interval<VAddr>;
+    const VAddr begin = image.info.guest_address;
+    const VAddr end = begin + image.info.guest_size;
+    const auto bytes = Interval::right_open(begin, end);
     {
         std::shared_lock lk{stale_memory_mutex};
-        if (boost::icl::contains(stale_pages, pages)) {
+        if (boost::icl::contains(stale_bytes, bytes)) {
             return;
         }
     }
+    // Only whole pages are watched: a page shared with other data would fault on every write to
+    // that data. The bytes of a shared page are dropped when a write to them is seen, as the
+    // image itself treats writes next to it.
+    const VAddr pages_begin = PageManager::GetNextPageAddr(begin - 1);
+    const VAddr pages_end = PageManager::GetPageAddr(end);
     std::scoped_lock lk{stale_memory_mutex};
-    boost::icl::interval_set<VAddr> new_pages{pages};
-    new_pages -= stale_pages;
-    for (const auto& interval : new_pages) {
-        tracker.UpdatePageWatchers(interval.lower(), interval.upper() - interval.lower(),
-                                   PageOp::Track);
+    stale_bytes += bytes;
+    if (pages_begin < pages_end) {
+        boost::icl::interval_set<VAddr> new_pages{Interval::right_open(pages_begin, pages_end)};
+        new_pages -= stale_pages;
+        for (const auto& interval : new_pages) {
+            tracker.UpdatePageWatchers(interval.lower(), interval.upper() - interval.lower(),
+                                       PageOp::Track);
+        }
+        stale_pages += new_pages;
     }
-    stale_pages += new_pages;
 }
 
 void TextureCache::ForgetStaleMemory(VAddr address, size_t size) {
     if (size == 0) {
         return;
     }
-    const auto pages = boost::icl::interval<VAddr>::right_open(
-        PageManager::GetPageAddr(address), PageManager::GetNextPageAddr(address + size - 1));
+    using Interval = boost::icl::interval<VAddr>;
+    const auto written = Interval::right_open(address, address + size);
+    const auto pages = Interval::right_open(PageManager::GetPageAddr(address),
+                                            PageManager::GetNextPageAddr(address + size - 1));
     {
         std::shared_lock lk{stale_memory_mutex};
-        if (!boost::icl::intersects(stale_pages, pages)) {
+        if (!boost::icl::intersects(stale_bytes, written) &&
+            !boost::icl::intersects(stale_pages, pages)) {
             return;
         }
     }
     std::scoped_lock lk{stale_memory_mutex};
+    stale_bytes -= written;
+    // Writes to an unwatched page go unseen from here on, so drop all of it.
     const auto watched = stale_pages & pages;
     for (const auto& interval : watched) {
         tracker.UpdatePageWatchers(interval.lower(), interval.upper() - interval.lower(),
                                    PageOp::Untrack);
     }
     stale_pages -= watched;
+    stale_bytes -= watched;
 }
 
 size_t TextureCache::StaleBytes(VAddr address, size_t size) {
     const auto window = boost::icl::interval<VAddr>::right_open(address, address + size);
     std::shared_lock lk{stale_memory_mutex};
-    return boost::icl::length(stale_pages & window);
+    return boost::icl::length(stale_bytes & window);
 }
 
 void TextureCache::MarkIfGuestMemoryStale(Image& image) {

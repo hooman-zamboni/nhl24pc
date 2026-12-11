@@ -465,8 +465,9 @@ private:
     Common::LRUCache<Sampler> sampler_lru_cache;
     const bool readback_linear_images;
     std::mutex download_images_mutex;
-    /// nhlport: pages of guest memory that are behind images whose newest data is on the GPU.
-    /// They stay write-watched so any write removes them from the record.
+    /// nhlport: guest memory that is behind images whose newest data is on the GPU, and the
+    /// whole pages of it that stay write-watched so any write removes them from the record.
+    boost::icl::interval_set<VAddr> stale_bytes;
     boost::icl::interval_set<VAddr> stale_pages;
     std::shared_mutex stale_memory_mutex;
     struct MetaDataInfo {
