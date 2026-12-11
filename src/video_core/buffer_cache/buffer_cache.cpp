@@ -567,6 +567,12 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
     memory_tracker->ForEachUploadRange(device_addr, size, is_written, [&](u64 addr, u64 size) {
         copies.emplace_back(total_size_bytes, addr, size);
         total_size_bytes += size;
+        if (VideoCore::Perf::draw_trace.load(std::memory_order_relaxed) && is_texel_buffer) {
+            VideoCore::Perf::DrawLog(
+                fmt::format("buf-upload f{} req {:#x}+{:#x} {} upload {:#x}+{:#x}",
+                            VideoCore::Perf::gpu_frame.load(std::memory_order_relaxed), device_addr,
+                            size, is_written ? "w" : "r", addr, size));
+        }
         if (VideoCore::Perf::draw_trace.load(std::memory_order_relaxed)) {
             // nhlport trace: a host page copied over ranges the GPU wrote ("clobber")
             gpu_modified_ranges.ForEachInRange(addr, size, [&](VAddr start, VAddr end) {
@@ -609,6 +615,12 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
             const bool cleared = texture_cache.IsMetaCleared(device_addr, 0);
             const u32 cmask_fill = cleared ? 0u : 0xffffffffu;
             runtime.FillBuffer(arena, arena->Offset(device_addr), size, cmask_fill);
+            if (VideoCore::Perf::draw_trace.load(std::memory_order_relaxed)) {
+                VideoCore::Perf::DrawLog(
+                    fmt::format("cmask-fill f{} @ {:#x} size {} value {:#x}",
+                                VideoCore::Perf::gpu_frame.load(std::memory_order_relaxed),
+                                device_addr, size, cmask_fill));
+            }
             // The game then treats every 4x4 block of the target as drawn (NHL 24 UI coverage
             // mask); remembered for the diagnostic log.
             if (!texture_cache.IsMetaShaderRead(device_addr)) {
@@ -665,6 +677,13 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
     }
     if (buffer_copies.empty()) {
         return false;
+    }
+    if (VideoCore::Perf::draw_trace.load(std::memory_order_relaxed)) {
+        VideoCore::Perf::DrawLog(
+            fmt::format("buf-from-image f{} req {:#x}+{} -> id {} {}x{} {} @ {:#x} size {:#x}",
+                        VideoCore::Perf::gpu_frame.load(std::memory_order_relaxed), device_addr,
+                        size, image_id.index, image.info.size.width, image.info.size.height,
+                        vk::to_string(image.info.pixel_format), image_addr, image.info.guest_size));
     }
     auto& tile_manager = texture_cache.GetTileManager();
     tile_manager.TileImage(image, buffer_copies, arena, arena_offset);
