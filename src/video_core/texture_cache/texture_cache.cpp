@@ -851,7 +851,10 @@ size_t TextureCache::StaleBytes(VAddr address, size_t size) {
 void TextureCache::MarkIfGuestMemoryStale(Image& image) {
     const auto& info = image.info;
     const size_t stale = StaleBytes(info.guest_address, info.guest_size);
-    image.guest_memory_stale = stale == info.guest_size;
+    // A few pages under a new image often drop out of the record, e.g. when metadata of an older
+    // image in the same pool is cleared. Uploading the stale rest to keep them would show old
+    // frames laid out for another size, so zero-fill when at least 90% is stale.
+    image.guest_memory_stale = stale >= info.guest_size - info.guest_size / 10;
     if (!image.guest_memory_stale && (image.diag_dirty_sources & 128) && info.guest_size >= 1_MB &&
         Diag::Enabled()) {
         Diag::Eventf("upload", "f{} {}x{} {} @ {:#x}: {} of {} KB not known to be stale",
