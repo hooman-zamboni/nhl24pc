@@ -421,9 +421,9 @@ private:
     /// Bytes of the range that are in the stale memory record.
     size_t StaleBytes(VAddr address, size_t size);
 
-    /// Marks a new image for a zero fill when uploading its guest memory would mostly bring back
-    /// stale bytes.
-    void MarkIfGuestMemoryStale(Image& image, bool only_written = false);
+    /// Marks a new image over stale memory for a zero fill, or for an upload that zeroes the
+    /// stale bytes when only part of its memory is stale.
+    void MarkIfGuestMemoryStale(Image& image);
 
     void GarbageCollectImages();
     void GarbageCollectSamplers();

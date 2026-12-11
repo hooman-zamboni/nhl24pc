@@ -848,59 +848,21 @@ size_t TextureCache::StaleBytes(VAddr address, size_t size) {
     return boost::icl::length(stale_bytes & window);
 }
 
-void TextureCache::MarkIfGuestMemoryStale(Image& image, bool only_written) {
+void TextureCache::MarkIfGuestMemoryStale(Image& image) {
     const auto& info = image.info;
-    using Interval = boost::icl::interval<VAddr>;
-    boost::icl::interval_set<VAddr> rest{
-        Interval::right_open(info.guest_address, info.guest_address + info.guest_size)};
-    {
-        std::shared_lock lk{stale_memory_mutex};
-        rest -= stale_bytes;
-    }
-    const size_t stale = info.guest_size - boost::icl::length(rest);
-    if (stale == 0) {
-        return;
-    }
+    const size_t stale = StaleBytes(info.guest_address, info.guest_size);
+    image.guest_memory_stale = stale == info.guest_size;
     // Parts of the memory under a new image often were never written by an image, or dropped
     // out of the record (e.g. when metadata of an older image in the same pool is cleared).
     // Uploading the stale part along with them shows old frames laid out for another size, so
-    // zero-fill when the rest is zero anyway, at least 90% is stale, or the image is created for
-    // a binding that only writes it.
-    const auto is_zero = [](VAddr begin, VAddr end) {
-        for (; begin < end && (begin & 7) != 0; ++begin) {
-            if (*std::bit_cast<const u8*>(begin) != 0) {
-                return false;
-            }
-        }
-        for (; begin + 8 <= end; begin += 8) {
-            if (*std::bit_cast<const u64*>(begin) != 0) {
-                return false;
-            }
-        }
-        for (; begin < end; ++begin) {
-            if (*std::bit_cast<const u8*>(begin) != 0) {
-                return false;
-            }
-        }
-        return true;
-    };
-    const bool mostly_stale = stale >= info.guest_size - info.guest_size / 10;
-    const bool rest_zero =
-        !only_written && !mostly_stale && std::ranges::all_of(rest, [&](const auto& interval) {
-            return is_zero(interval.lower(), interval.upper());
-        });
-    image.guest_memory_stale = only_written || mostly_stale || rest_zero;
-    if ((image.diag_dirty_sources & 128) && info.guest_size >= 1_MB && Diag::Enabled() &&
-        stale != info.guest_size) {
-        Diag::Eventf("upload", "f{} {}x{} {} @ {:#x}: {} of {} KB not known to be stale, {}, {}",
+    // the upload zeroes the stale bytes and keeps the rest.
+    image.zero_stale_bytes = stale != 0 && !image.guest_memory_stale;
+    if (image.zero_stale_bytes && (image.diag_dirty_sources & 128) && info.guest_size >= 1_MB &&
+        Diag::Enabled()) {
+        Diag::Eventf("upload", "f{} {}x{} {} @ {:#x}: {} of {} KB not known to be stale",
                      VideoCore::Perf::gpu_frame.load(std::memory_order_relaxed), info.size.width,
                      info.size.height, vk::to_string(info.pixel_format), info.guest_address,
-                     (info.guest_size - stale) >> 10, info.guest_size >> 10,
-                     only_written   ? "only written"
-                     : mostly_stale ? "mostly stale"
-                     : rest_zero    ? "rest zero"
-                                    : "rest not zero",
-                     image.guest_memory_stale ? "zero-filled" : "uploaded");
+                     (info.guest_size - stale) >> 10, info.guest_size >> 10);
     }
 }
 
@@ -1080,7 +1042,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         }
         image_id = slot_images.Insert(instance, runtime, slot_image_views, new_info);
         slot_images[image_id].diag_dirty_sources |= diag_recycled;
-        MarkIfGuestMemoryStale(slot_images[image_id], !desc.is_read);
+        MarkIfGuestMemoryStale(slot_images[image_id]);
         RegisterImage(image_id);
     }
 
@@ -1358,8 +1320,19 @@ void TextureCache::RefreshImage(Image& image) {
 
     scheduler.EndRendering();
 
-    const auto [in_buffer, in_offset] =
-        buffer_cache.ObtainBufferForImage(image.info.guest_address, image.info.guest_size);
+    SmallVector<std::pair<VAddr, VAddr>, 16> zero_ranges;
+    if (std::exchange(image.zero_stale_bytes, false)) {
+        using Interval = boost::icl::interval<VAddr>;
+        std::shared_lock lk{stale_memory_mutex};
+        const auto stale =
+            stale_bytes & Interval::right_open(image.info.guest_address,
+                                               image.info.guest_address + image.info.guest_size);
+        for (const auto& interval : stale) {
+            zero_ranges.emplace_back(interval.lower(), interval.upper());
+        }
+    }
+    const auto [in_buffer, in_offset] = buffer_cache.ObtainBufferForImage(
+        image.info.guest_address, image.info.guest_size, zero_ranges);
     const auto [buffer, offset] = tile_manager.DetileImage(in_buffer, in_offset, image.info);
     for (auto& copy : image_copies) {
         copy.bufferOffset += offset;
