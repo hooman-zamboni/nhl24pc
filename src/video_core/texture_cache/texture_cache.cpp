@@ -97,6 +97,8 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     if (False(image.flags & ImageFlagBits::GpuModified)) {
         return;
     }
+    // The download writes the image back to guest memory, which is no longer stale.
+    ForgetStaleMemory(image.info.guest_address, image.info.guest_size);
     const u32 download_size = image.info.pitch * image.info.size.height * image.info.size.depth *
                               image.info.resources.layers * (image.info.num_bits / 8);
     ASSERT(download_size <= image.info.guest_size);
@@ -165,6 +167,7 @@ static bool SkipSmallGpuInvalidations() {
 void TextureCache::InvalidateMemory(VAddr addr, size_t size, bool from_cp) {
     const auto pages_start = PageManager::GetPageAddr(addr);
     const auto pages_end = PageManager::GetNextPageAddr(addr + size - 1);
+    ForgetStaleMemory(addr, size);
 
     SmallVector<ImageId, 8> image_ids;
     ForEachImageInRegion(pages_start, pages_end - pages_start,
@@ -245,6 +248,7 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size, bool from_cp) {
 }
 
 void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
+    ForgetStaleMemory(address, max_size);
     ForEachImageInRegion(address, max_size, [&](ImageId image_id, Image& image) {
         // Only consider images that match base address.
         // TODO: Maybe also consider subresources
@@ -288,6 +292,7 @@ void TextureCache::UnmapMemory(VAddr cpu_addr, size_t size) {
         VideoCore::Perf::NoteFree(VideoCore::Perf::FreeUnmap);
         FreeImage(id);
     }
+    ForgetStaleMemory(cpu_addr, size);
 }
 
 ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, BindingType binding,
@@ -796,6 +801,62 @@ static bool RangesCover(std::span<std::pair<VAddr, VAddr>> ranges, VAddr address
     return covered >= address + size;
 }
 
+void TextureCache::RememberStaleMemory(const Image& image) {
+    if (!GpuHoldsNewestData(image)) {
+        return;
+    }
+    using Interval = boost::icl::interval<VAddr>;
+    const VAddr begin = image.info.guest_address;
+    const VAddr end = begin + image.info.guest_size;
+    const auto pages = Interval::right_open(PageManager::GetPageAddr(begin),
+                                            PageManager::GetNextPageAddr(end - 1));
+    std::scoped_lock lk{stale_memory_mutex};
+    stale_memory += Interval::right_open(begin, end);
+    boost::icl::interval_set<VAddr> new_pages{pages};
+    new_pages -= stale_watched_pages;
+    for (const auto& interval : new_pages) {
+        tracker.UpdatePageWatchers(interval.lower(), interval.upper() - interval.lower(),
+                                   PageOp::Track);
+    }
+    stale_watched_pages += new_pages;
+}
+
+void TextureCache::ForgetStaleMemory(VAddr address, size_t size) {
+    if (size == 0) {
+        return;
+    }
+    using Interval = boost::icl::interval<VAddr>;
+    const auto pages = Interval::right_open(PageManager::GetPageAddr(address),
+                                            PageManager::GetNextPageAddr(address + size - 1));
+    std::scoped_lock lk{stale_memory_mutex};
+    if (stale_watched_pages.empty()) {
+        return;
+    }
+    stale_memory -= pages;
+    const auto watched = stale_watched_pages & pages;
+    for (const auto& interval : watched) {
+        tracker.UpdatePageWatchers(interval.lower(), interval.upper() - interval.lower(),
+                                   PageOp::Untrack);
+    }
+    stale_watched_pages -= watched;
+}
+
+bool TextureCache::IsMemoryStale(std::span<std::pair<VAddr, VAddr>> image_ranges, VAddr address,
+                                 size_t size) {
+    SmallVector<std::pair<VAddr, VAddr>, 16> ranges;
+    for (const auto& range : image_ranges) {
+        ranges.push_back(range);
+    }
+    {
+        std::scoped_lock lk{stale_memory_mutex};
+        const auto window = boost::icl::interval<VAddr>::right_open(address, address + size);
+        for (const auto& interval : stale_memory& window) {
+            ranges.emplace_back(interval.lower(), interval.upper());
+        }
+    }
+    return RangesCover(ranges, address, size);
+}
+
 ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     VideoCore::Perf::tc_expand.fetch_add(1, std::memory_order_relaxed);
     {
@@ -830,7 +891,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     const auto new_image_id = slot_images.Insert(instance, runtime, slot_image_views, expanded_info);
     slot_images[new_image_id].guest_memory_stale =
         memory_stale &&
-        RangesCover(stale_ranges, expanded_info.guest_address, expanded_info.guest_size);
+        IsMemoryStale(stale_ranges, expanded_info.guest_address, expanded_info.guest_size);
     RegisterImage(new_image_id);
 
     auto& src_image = slot_images[image_id];
@@ -963,7 +1024,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         }
         image_id = slot_images.Insert(instance, runtime, slot_image_views, new_info);
         slot_images[image_id].guest_memory_stale =
-            memory_stale && RangesCover(stale_ranges, new_info.guest_address, new_info.guest_size);
+            memory_stale &&
+            IsMemoryStale(stale_ranges, new_info.guest_address, new_info.guest_size);
         slot_images[image_id].diag_dirty_sources |= diag_recycled;
         RegisterImage(image_id);
     }

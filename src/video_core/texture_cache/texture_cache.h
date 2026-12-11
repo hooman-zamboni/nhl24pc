@@ -7,6 +7,7 @@
 #include <vector>
 #include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
+#include <boost/icl/interval_set.hpp>
 
 #include "common/lru_cache.h"
 #include "common/multi_level_page_table.h"
@@ -400,6 +401,7 @@ private:
             NoteDoubleFree(image_id);
             return;
         }
+        RememberStaleMemory(slot_images[image_id]);
         {
             std::scoped_lock lk{slot_images[image_id].mutex};
             UntrackImage(image_id);
@@ -407,6 +409,15 @@ private:
         UnregisterImage(image_id);
         DeleteImage(image_id);
     }
+
+    /// Records the memory of an image being freed as stale if its newest data is on the GPU.
+    void RememberStaleMemory(const Image& image);
+
+    /// Drops the pages of a written range from the stale memory record.
+    void ForgetStaleMemory(VAddr address, size_t size);
+
+    /// True when the ranges, together with the stale memory record, cover the whole range.
+    bool IsMemoryStale(std::span<std::pair<VAddr, VAddr>> image_ranges, VAddr address, size_t size);
 
     void GarbageCollectImages();
     void GarbageCollectSamplers();
@@ -450,6 +461,11 @@ private:
     Common::LRUCache<Sampler> sampler_lru_cache;
     const bool readback_linear_images;
     std::mutex download_images_mutex;
+    /// nhlport: guest memory last held by freed images whose newest data was on the GPU. Its
+    /// pages stay write-watched so any write removes them from the record.
+    boost::icl::interval_set<VAddr> stale_memory;
+    boost::icl::interval_set<VAddr> stale_watched_pages;
+    std::mutex stale_memory_mutex;
     struct MetaDataInfo {
         MetaType type;
         s32 clear_mask = -1;
