@@ -162,6 +162,10 @@ public:
     u64 last_fault_frame{~u64{0}}; ///< gpu frame of the last CPU write fault
     u32 fault_frames{};             ///< distinct gpu frames with CPU write faults
     bool cp_written{};              ///< filled by WRITE_DATA inside the command stream
+    /// nhlport: every byte of guest memory under this image belonged to images whose newest
+    /// data was on the GPU, which never writes it back. Uploading that memory would only copy
+    /// stale bytes, so the image is zero-filled on the GPU instead until something writes it.
+    bool guest_memory_stale{};
     bool streamed{};
     u64 streamed_refresh_frame{~u64{0}};
     /// nhlport diagnostics: what made the next upload necessary (bits: 1 new image, 2 CPU write,

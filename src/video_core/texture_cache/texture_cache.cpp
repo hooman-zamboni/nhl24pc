@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdlib>
@@ -140,6 +141,7 @@ void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
         image.hash = XXH3_64bits(addr, image.info.guest_size);
     }
     image.flags |= ImageFlagBits::MaybeCpuDirty;
+    image.guest_memory_stale = false;
     image.diag_dirty_sources |= 32;
     UntrackImage(image_id);
 }
@@ -198,10 +200,12 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size, bool from_cp) {
                 image.cp_written = true;
                 image.streamed = false;
                 image.flags |= ImageFlagBits::CpuDirty;
+                image.guest_memory_stale = false;
                 image.diag_dirty_sources |= 4;
                 continue;
             }
             image.flags |= ImageFlagBits::CpuDirty;
+            image.guest_memory_stale = false;
             image.diag_dirty_sources |= 2;
             UntrackImage(image_id);
             ++image.cpu_fault_count;
@@ -269,6 +273,7 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
         }
         Diag::C::tc_gpu_inval.fetch_add(1, std::memory_order_relaxed);
         image.flags |= ImageFlagBits::GpuDirty;
+        image.guest_memory_stale = false;
         image.diag_dirty_sources |= 8;
         image.diag_gpu_source = VideoCore::Perf::inval_source;
         image.diag_gpu_size = max_size;
@@ -768,6 +773,29 @@ void TextureCache::ApplyRememberedMips(ImageInfo& info) const {
     info.UpdateSize();
 }
 
+/// True when the newest data of the image is on the GPU only. Linear images are left out: they
+/// can be read back into guest memory.
+static bool GpuHoldsNewestData(const Image& image) {
+    static const bool enabled = [] {
+        const char* env = std::getenv("NHLPORT_STALE_ZERO");
+        return !(env && env[0] == '0');
+    }();
+    return enabled && image.SafeToDownload() && image.info.IsTiled();
+}
+
+/// True when [address, address + size) lies entirely within the given ranges.
+static bool RangesCover(std::span<std::pair<VAddr, VAddr>> ranges, VAddr address, size_t size) {
+    std::ranges::sort(ranges);
+    VAddr covered = address;
+    for (const auto& [begin, end] : ranges) {
+        if (begin > covered) {
+            break;
+        }
+        covered = std::max(covered, end);
+    }
+    return covered >= address + size;
+}
+
 ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     VideoCore::Perf::tc_expand.fetch_add(1, std::memory_order_relaxed);
     {
@@ -787,7 +815,22 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
         slot_images[image_id].info.resources.layers == info.resources.layers) {
         ApplyRememberedMips(expanded_info);
     }
+    SmallVector<std::pair<VAddr, VAddr>, 8> stale_ranges;
+    bool memory_stale = true;
+    ForEachImageInRegion(
+        expanded_info.guest_address, expanded_info.guest_size, [&](ImageId, Image& image) {
+            if (!GpuHoldsNewestData(image)) {
+                memory_stale = false;
+                return true;
+            }
+            stale_ranges.emplace_back(image.info.guest_address,
+                                      image.info.guest_address + image.info.guest_size);
+            return false;
+        });
     const auto new_image_id = slot_images.Insert(instance, runtime, slot_image_views, expanded_info);
+    slot_images[new_image_id].guest_memory_stale =
+        memory_stale &&
+        RangesCover(stale_ranges, expanded_info.guest_address, expanded_info.guest_size);
     RegisterImage(new_image_id);
 
     auto& src_image = slot_images[image_id];
@@ -822,9 +865,17 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
 
     SmallVector<ImageId, 8> image_ids;
     u32 diag_recycled = 0;
+    SmallVector<std::pair<VAddr, VAddr>, 8> stale_ranges;
+    bool memory_stale = true;
     ForEachImageInRegion(info.guest_address, info.guest_size, [&](ImageId image_id, Image& image) {
         image_ids.push_back(image_id);
         diag_recycled |= True(image.flags & ImageFlagBits::GpuModified) ? 64u | 128u : 64u;
+        if (GpuHoldsNewestData(image)) {
+            stale_ranges.emplace_back(image.info.guest_address,
+                                      image.info.guest_address + image.info.guest_size);
+        } else {
+            memory_stale = false;
+        }
     });
 
     ImageId image_id{};
@@ -911,6 +962,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
             ApplyRememberedMips(new_info);
         }
         image_id = slot_images.Insert(instance, runtime, slot_image_views, new_info);
+        slot_images[image_id].guest_memory_stale =
+            memory_stale && RangesCover(stale_ranges, new_info.guest_address, new_info.guest_size);
         slot_images[image_id].diag_dirty_sources |= diag_recycled;
         RegisterImage(image_id);
     }
@@ -1111,6 +1164,28 @@ void TextureCache::RefreshImage(Image& image) {
             return;
         }
         image.hash = hash;
+    }
+
+    if (image.guest_memory_stale && !image.info.props.is_block) {
+        image.guest_memory_stale = false;
+        image.diag_dirty_sources = 0;
+        if (image.info.guest_size >= 1_MB && Diag::Enabled()) {
+            // Sample the guest bytes to see whether the zero fill matches what an upload gives.
+            const auto* bytes = std::bit_cast<const u64*>(image.info.guest_address);
+            bool zero = true;
+            for (size_t offset = 0; zero && offset + 64 <= image.info.guest_size; offset += 4_KB) {
+                for (u32 i = 0; i < 8; ++i) {
+                    zero &= bytes[offset / 8 + i] == 0;
+                }
+            }
+            Diag::Eventf("upload", "f{} skipped {}x{} {} @ {:#x}: {} KB for {} [{}], memory {}",
+                         VideoCore::Perf::gpu_frame.load(std::memory_order_relaxed),
+                         image.info.size.width, image.info.size.height,
+                         vk::to_string(image.info.pixel_format), image.info.guest_address,
+                         image.info.guest_size >> 10, context, use, zero ? "zero" : "not zero");
+        }
+        runtime.ZeroImage(&image);
+        return;
     }
 
     const u32 num_layers = image.info.resources.layers;

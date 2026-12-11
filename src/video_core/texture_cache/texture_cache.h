@@ -159,6 +159,7 @@ public:
             if (image.streamed_refresh_frame != frame) {
                 image.streamed_refresh_frame = frame;
                 image.flags |= ImageFlagBits::CpuDirty;
+                image.guest_memory_stale = false;
                 image.diag_dirty_sources |= 16;
             }
         } else {
