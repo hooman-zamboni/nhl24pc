@@ -848,7 +848,7 @@ size_t TextureCache::StaleBytes(VAddr address, size_t size) {
     return boost::icl::length(stale_bytes & window);
 }
 
-void TextureCache::MarkIfGuestMemoryStale(Image& image) {
+void TextureCache::MarkIfGuestMemoryStale(Image& image, bool only_written) {
     const auto& info = image.info;
     using Interval = boost::icl::interval<VAddr>;
     boost::icl::interval_set<VAddr> rest{
@@ -864,7 +864,8 @@ void TextureCache::MarkIfGuestMemoryStale(Image& image) {
     // Parts of the memory under a new image often were never written by an image, or dropped
     // out of the record (e.g. when metadata of an older image in the same pool is cleared).
     // Uploading the stale part along with them shows old frames laid out for another size, so
-    // zero-fill when the rest is zero anyway or at least 90% is stale.
+    // zero-fill when the rest is zero anyway, at least 90% is stale, or the image is created for
+    // a binding that only writes it.
     const auto is_zero = [](VAddr begin, VAddr end) {
         for (; begin < end && (begin & 7) != 0; ++begin) {
             if (*std::bit_cast<const u8*>(begin) != 0) {
@@ -883,16 +884,22 @@ void TextureCache::MarkIfGuestMemoryStale(Image& image) {
         }
         return true;
     };
-    const bool rest_zero = std::ranges::all_of(
-        rest, [&](const auto& interval) { return is_zero(interval.lower(), interval.upper()); });
-    image.guest_memory_stale = rest_zero || stale >= info.guest_size - info.guest_size / 10;
+    const bool mostly_stale = stale >= info.guest_size - info.guest_size / 10;
+    const bool rest_zero =
+        !only_written && !mostly_stale && std::ranges::all_of(rest, [&](const auto& interval) {
+            return is_zero(interval.lower(), interval.upper());
+        });
+    image.guest_memory_stale = only_written || mostly_stale || rest_zero;
     if ((image.diag_dirty_sources & 128) && info.guest_size >= 1_MB && Diag::Enabled() &&
         stale != info.guest_size) {
         Diag::Eventf("upload", "f{} {}x{} {} @ {:#x}: {} of {} KB not known to be stale, {}, {}",
                      VideoCore::Perf::gpu_frame.load(std::memory_order_relaxed), info.size.width,
                      info.size.height, vk::to_string(info.pixel_format), info.guest_address,
                      (info.guest_size - stale) >> 10, info.guest_size >> 10,
-                     rest_zero ? "zero" : "not zero",
+                     only_written   ? "only written"
+                     : mostly_stale ? "mostly stale"
+                     : rest_zero    ? "rest zero"
+                                    : "rest not zero",
                      image.guest_memory_stale ? "zero-filled" : "uploaded");
     }
 }
@@ -1073,7 +1080,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         }
         image_id = slot_images.Insert(instance, runtime, slot_image_views, new_info);
         slot_images[image_id].diag_dirty_sources |= diag_recycled;
-        MarkIfGuestMemoryStale(slot_images[image_id]);
+        MarkIfGuestMemoryStale(slot_images[image_id], !desc.is_read);
         RegisterImage(image_id);
     }
 
