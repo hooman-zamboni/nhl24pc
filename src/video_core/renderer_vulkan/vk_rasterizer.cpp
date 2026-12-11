@@ -965,28 +965,6 @@ void Rasterizer::DumpAllBoundImages() {
         texture_cache.DumpImage(image_id);
         ++count;
     }
-    // nhlport trace: the GPU copy of the shader's buffers as the dispatch left them
-    for (const auto& bound : bound_buffers) {
-        if (bound.size < 1024) {
-            continue;
-        }
-        auto& staging_pool = runtime.GetStagingPool();
-        const auto staging = staging_pool.Request(bound.size, VideoCore::MemoryType::HostCached, 4);
-        const std::array copies{vk::BufferCopy{
-            .srcOffset = bound.offset,
-            .dstOffset = staging.offset,
-            .size = bound.size,
-        }};
-        runtime.CopyBuffer(bound.buffer, staging.buffer, copies);
-        scheduler.Finish();
-        staging.buffer->Invalidate(staging.offset, bound.size);
-        const VAddr addr = bound.buffer->CpuAddr() + bound.offset;
-        const auto path = Common::FS::GetUserPath(Common::FS::PathType::CapturesDir) /
-                          fmt::format("cbuf_{:#x}_{}_f{}.raw", addr, bound.size,
-                                      VideoCore::Perf::gpu_frame.load(std::memory_order_relaxed));
-        Common::FS::IOFile file{path, Common::FS::FileAccessMode::Create};
-        file.WriteSpan(std::span<const u8>{staging.mapped, bound.size});
-    }
     {
         // nhlport trace: the GDS contents (tile list counters) once the GPU is idle
         scheduler.Finish();
