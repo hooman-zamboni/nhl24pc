@@ -410,14 +410,17 @@ private:
         DeleteImage(image_id);
     }
 
-    /// Records the memory of an image being freed as stale if its newest data is on the GPU.
-    void RememberStaleMemory(const Image& image);
+    /// Records the memory of an image as stale when its newest data is on the GPU.
+    void RememberStaleMemory(Image& image);
 
     /// Drops the pages of a written range from the stale memory record.
     void ForgetStaleMemory(VAddr address, size_t size);
 
-    /// True when the ranges, together with the stale memory record, cover the whole range.
-    bool IsMemoryStale(std::span<std::pair<VAddr, VAddr>> image_ranges, VAddr address, size_t size);
+    /// Bytes of the range that are in the stale memory record.
+    size_t StaleBytes(VAddr address, size_t size);
+
+    /// Marks a new image for a zero fill when all of its guest memory is stale.
+    void MarkIfGuestMemoryStale(Image& image);
 
     void GarbageCollectImages();
     void GarbageCollectSamplers();
@@ -466,6 +469,7 @@ private:
     boost::icl::interval_set<VAddr> stale_memory;
     boost::icl::interval_set<VAddr> stale_watched_pages;
     std::mutex stale_memory_mutex;
+    u64 stale_generation{}; ///< bumped whenever pages leave the record
     struct MetaDataInfo {
         MetaType type;
         s32 clear_mask = -1;

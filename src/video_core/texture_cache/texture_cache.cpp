@@ -778,31 +778,13 @@ void TextureCache::ApplyRememberedMips(ImageInfo& info) const {
     info.UpdateSize();
 }
 
-/// True when the newest data of the image is on the GPU only. Linear images are left out: they
-/// can be read back into guest memory.
-static bool GpuHoldsNewestData(const Image& image) {
+void TextureCache::RememberStaleMemory(Image& image) {
     static const bool enabled = [] {
         const char* env = std::getenv("NHLPORT_STALE_ZERO");
         return !(env && env[0] == '0');
     }();
-    return enabled && image.SafeToDownload() && image.info.IsTiled();
-}
-
-/// True when [address, address + size) lies entirely within the given ranges.
-static bool RangesCover(std::span<std::pair<VAddr, VAddr>> ranges, VAddr address, size_t size) {
-    std::ranges::sort(ranges);
-    VAddr covered = address;
-    for (const auto& [begin, end] : ranges) {
-        if (begin > covered) {
-            break;
-        }
-        covered = std::max(covered, end);
-    }
-    return covered >= address + size;
-}
-
-void TextureCache::RememberStaleMemory(const Image& image) {
-    if (!GpuHoldsNewestData(image)) {
+    // Only images whose newest data is on the GPU: guest memory is then behind them.
+    if (!enabled || !image.SafeToDownload()) {
         return;
     }
     using Interval = boost::icl::interval<VAddr>;
@@ -811,6 +793,10 @@ void TextureCache::RememberStaleMemory(const Image& image) {
     const auto pages = Interval::right_open(PageManager::GetPageAddr(begin),
                                             PageManager::GetNextPageAddr(end - 1));
     std::scoped_lock lk{stale_memory_mutex};
+    if (image.stale_generation == stale_generation) {
+        return;
+    }
+    image.stale_generation = stale_generation;
     stale_memory += Interval::right_open(begin, end);
     boost::icl::interval_set<VAddr> new_pages{pages};
     new_pages -= stale_watched_pages;
@@ -829,11 +815,12 @@ void TextureCache::ForgetStaleMemory(VAddr address, size_t size) {
     const auto pages = Interval::right_open(PageManager::GetPageAddr(address),
                                             PageManager::GetNextPageAddr(address + size - 1));
     std::scoped_lock lk{stale_memory_mutex};
-    if (stale_watched_pages.empty()) {
+    const auto watched = stale_watched_pages & pages;
+    if (watched.empty()) {
         return;
     }
+    ++stale_generation;
     stale_memory -= pages;
-    const auto watched = stale_watched_pages & pages;
     for (const auto& interval : watched) {
         tracker.UpdatePageWatchers(interval.lower(), interval.upper() - interval.lower(),
                                    PageOp::Untrack);
@@ -841,20 +828,23 @@ void TextureCache::ForgetStaleMemory(VAddr address, size_t size) {
     stale_watched_pages -= watched;
 }
 
-bool TextureCache::IsMemoryStale(std::span<std::pair<VAddr, VAddr>> image_ranges, VAddr address,
-                                 size_t size) {
-    SmallVector<std::pair<VAddr, VAddr>, 16> ranges;
-    for (const auto& range : image_ranges) {
-        ranges.push_back(range);
+size_t TextureCache::StaleBytes(VAddr address, size_t size) {
+    const auto window = boost::icl::interval<VAddr>::right_open(address, address + size);
+    std::scoped_lock lk{stale_memory_mutex};
+    return boost::icl::length(stale_memory & window);
+}
+
+void TextureCache::MarkIfGuestMemoryStale(Image& image) {
+    const auto& info = image.info;
+    const size_t stale = StaleBytes(info.guest_address, info.guest_size);
+    image.guest_memory_stale = stale == info.guest_size;
+    if (!image.guest_memory_stale && (image.diag_dirty_sources & 128) && info.guest_size >= 1_MB &&
+        Diag::Enabled()) {
+        Diag::Eventf("upload", "f{} {}x{} {} @ {:#x}: {} of {} KB not known to be stale",
+                     VideoCore::Perf::gpu_frame.load(std::memory_order_relaxed), info.size.width,
+                     info.size.height, vk::to_string(info.pixel_format), info.guest_address,
+                     (info.guest_size - stale) >> 10, info.guest_size >> 10);
     }
-    {
-        std::scoped_lock lk{stale_memory_mutex};
-        const auto window = boost::icl::interval<VAddr>::right_open(address, address + size);
-        for (const auto& interval : stale_memory& window) {
-            ranges.emplace_back(interval.lower(), interval.upper());
-        }
-    }
-    return RangesCover(ranges, address, size);
 }
 
 ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
@@ -876,22 +866,8 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
         slot_images[image_id].info.resources.layers == info.resources.layers) {
         ApplyRememberedMips(expanded_info);
     }
-    SmallVector<std::pair<VAddr, VAddr>, 8> stale_ranges;
-    bool memory_stale = true;
-    ForEachImageInRegion(
-        expanded_info.guest_address, expanded_info.guest_size, [&](ImageId, Image& image) {
-            if (!GpuHoldsNewestData(image)) {
-                memory_stale = false;
-                return true;
-            }
-            stale_ranges.emplace_back(image.info.guest_address,
-                                      image.info.guest_address + image.info.guest_size);
-            return false;
-        });
+    RememberStaleMemory(slot_images[image_id]);
     const auto new_image_id = slot_images.Insert(instance, runtime, slot_image_views, expanded_info);
-    slot_images[new_image_id].guest_memory_stale =
-        memory_stale &&
-        IsMemoryStale(stale_ranges, expanded_info.guest_address, expanded_info.guest_size);
     RegisterImage(new_image_id);
 
     auto& src_image = slot_images[image_id];
@@ -904,6 +880,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
                              src_image.info.size.depth >= new_image.info.size.depth;
     new_image.diag_dirty_sources |=
         True(src_image.flags & ImageFlagBits::GpuModified) ? 64u | 128u : 64u;
+    MarkIfGuestMemoryStale(new_image);
     VideoCore::Perf::upload_use = copy_covers ? "then fully overwritten by the GPU copy"
                                               : "then partly overwritten by the GPU copy";
     VideoCore::Perf::upload_context = "expand";
@@ -926,17 +903,9 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
 
     SmallVector<ImageId, 8> image_ids;
     u32 diag_recycled = 0;
-    SmallVector<std::pair<VAddr, VAddr>, 8> stale_ranges;
-    bool memory_stale = true;
     ForEachImageInRegion(info.guest_address, info.guest_size, [&](ImageId image_id, Image& image) {
         image_ids.push_back(image_id);
         diag_recycled |= True(image.flags & ImageFlagBits::GpuModified) ? 64u | 128u : 64u;
-        if (GpuHoldsNewestData(image)) {
-            stale_ranges.emplace_back(image.info.guest_address,
-                                      image.info.guest_address + image.info.guest_size);
-        } else {
-            memory_stale = false;
-        }
     });
 
     ImageId image_id{};
@@ -1023,10 +992,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
             ApplyRememberedMips(new_info);
         }
         image_id = slot_images.Insert(instance, runtime, slot_image_views, new_info);
-        slot_images[image_id].guest_memory_stale =
-            memory_stale &&
-            IsMemoryStale(stale_ranges, new_info.guest_address, new_info.guest_size);
         slot_images[image_id].diag_dirty_sources |= diag_recycled;
+        MarkIfGuestMemoryStale(slot_images[image_id]);
         RegisterImage(image_id);
     }
 
@@ -1088,6 +1055,9 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
                                   : desc.is_read                    ? "shader reads and writes"
                                                                     : "shader only writes";
     UpdateImage(image_id);
+    if (desc.type == BindingType::Storage) {
+        RememberStaleMemory(image);
+    }
     return image.FindView(desc.view_info);
 }
 
@@ -1101,6 +1071,7 @@ ImageView& TextureCache::FindRenderTarget(ImageId image_id, const ImageDesc& des
     image.usage.render_target = 1u;
     VideoCore::Perf::upload_context = "colour target";
     UpdateImage(image_id);
+    RememberStaleMemory(image);
 
     // Register meta data for this color buffer
     if (desc.info.meta_info.cmask_addr) {
@@ -1120,6 +1091,7 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
     image.usage.depth_target = 1u;
     VideoCore::Perf::upload_context = "depth target";
     UpdateImage(image_id);
+    RememberStaleMemory(image);
 
     // Register meta data for this depth buffer
     if (desc.info.meta_info.htile_addr) {

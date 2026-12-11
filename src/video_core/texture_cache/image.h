@@ -166,6 +166,7 @@ public:
     /// data was on the GPU, which never writes it back. Uploading that memory would only copy
     /// stale bytes, so the image is zero-filled on the GPU instead until something writes it.
     bool guest_memory_stale{};
+    u64 stale_generation{~u64{0}}; ///< record generation when this image was last recorded
     bool streamed{};
     u64 streamed_refresh_frame{~u64{0}};
     /// nhlport diagnostics: what made the next upload necessary (bits: 1 new image, 2 CPU write,
