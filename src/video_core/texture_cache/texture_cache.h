@@ -4,6 +4,7 @@
 #pragma once
 
 #include <mutex>
+#include <shared_mutex>
 #include <vector>
 #include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
@@ -464,12 +465,10 @@ private:
     Common::LRUCache<Sampler> sampler_lru_cache;
     const bool readback_linear_images;
     std::mutex download_images_mutex;
-    /// nhlport: guest memory last held by freed images whose newest data was on the GPU. Its
-    /// pages stay write-watched so any write removes them from the record.
-    boost::icl::interval_set<VAddr> stale_memory;
-    boost::icl::interval_set<VAddr> stale_watched_pages;
-    std::mutex stale_memory_mutex;
-    u64 stale_generation{}; ///< bumped whenever pages leave the record
+    /// nhlport: pages of guest memory that are behind images whose newest data is on the GPU.
+    /// They stay write-watched so any write removes them from the record.
+    boost::icl::interval_set<VAddr> stale_pages;
+    std::shared_mutex stale_memory_mutex;
     struct MetaDataInfo {
         MetaType type;
         s32 clear_mask = -1;
