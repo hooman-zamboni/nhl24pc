@@ -850,17 +850,50 @@ size_t TextureCache::StaleBytes(VAddr address, size_t size) {
 
 void TextureCache::MarkIfGuestMemoryStale(Image& image) {
     const auto& info = image.info;
-    const size_t stale = StaleBytes(info.guest_address, info.guest_size);
-    // A few pages under a new image often drop out of the record, e.g. when metadata of an older
-    // image in the same pool is cleared. Uploading the stale rest to keep them would show old
-    // frames laid out for another size, so zero-fill when at least 90% is stale.
-    image.guest_memory_stale = stale >= info.guest_size - info.guest_size / 10;
-    if (!image.guest_memory_stale && (image.diag_dirty_sources & 128) && info.guest_size >= 1_MB &&
-        Diag::Enabled()) {
-        Diag::Eventf("upload", "f{} {}x{} {} @ {:#x}: {} of {} KB not known to be stale",
+    using Interval = boost::icl::interval<VAddr>;
+    boost::icl::interval_set<VAddr> rest{
+        Interval::right_open(info.guest_address, info.guest_address + info.guest_size)};
+    {
+        std::shared_lock lk{stale_memory_mutex};
+        rest -= stale_bytes;
+    }
+    const size_t stale = info.guest_size - boost::icl::length(rest);
+    if (stale == 0) {
+        return;
+    }
+    // Parts of the memory under a new image often were never written by an image, or dropped
+    // out of the record (e.g. when metadata of an older image in the same pool is cleared).
+    // Uploading the stale part along with them shows old frames laid out for another size, so
+    // zero-fill when the rest is zero anyway or at least 90% is stale.
+    const auto is_zero = [](VAddr begin, VAddr end) {
+        for (; begin < end && (begin & 7) != 0; ++begin) {
+            if (*std::bit_cast<const u8*>(begin) != 0) {
+                return false;
+            }
+        }
+        for (; begin + 8 <= end; begin += 8) {
+            if (*std::bit_cast<const u64*>(begin) != 0) {
+                return false;
+            }
+        }
+        for (; begin < end; ++begin) {
+            if (*std::bit_cast<const u8*>(begin) != 0) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const bool rest_zero = std::ranges::all_of(
+        rest, [&](const auto& interval) { return is_zero(interval.lower(), interval.upper()); });
+    image.guest_memory_stale = rest_zero || stale >= info.guest_size - info.guest_size / 10;
+    if ((image.diag_dirty_sources & 128) && info.guest_size >= 1_MB && Diag::Enabled() &&
+        stale != info.guest_size) {
+        Diag::Eventf("upload", "f{} {}x{} {} @ {:#x}: {} of {} KB not known to be stale, {}, {}",
                      VideoCore::Perf::gpu_frame.load(std::memory_order_relaxed), info.size.width,
                      info.size.height, vk::to_string(info.pixel_format), info.guest_address,
-                     (info.guest_size - stale) >> 10, info.guest_size >> 10);
+                     (info.guest_size - stale) >> 10, info.guest_size >> 10,
+                     rest_zero ? "zero" : "not zero",
+                     image.guest_memory_stale ? "zero-filled" : "uploaded");
     }
 }
 
