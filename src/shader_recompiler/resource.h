@@ -126,6 +126,7 @@ struct ImageResource {
     bool is_atomic{};
     bool is_array{};
     bool is_written{};
+    bool is_read{};
     bool is_r128{};
     u8 constant_mip_index{};
     MipStorageFallbackMode mip_fallback_mode{};

@@ -1495,6 +1495,28 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
             image = &texture_cache.GetImage(image_id);
         }
         const u64 uploaded_before = Diag::C::tc_refresh_bytes.load(std::memory_order_relaxed);
+        static thread_local std::string target_use;
+        if (Diag::Enabled()) {
+            using Factor = AmdGpu::BlendControl::BlendFactor;
+            using Func = AmdGpu::BlendControl::BlendFunc;
+            const auto reads_dst = [](Factor src, Func func, Factor dst) {
+                return src == Factor::DstColor || src == Factor::OneMinusDstColor ||
+                       src == Factor::DstAlpha || src == Factor::OneMinusDstAlpha ||
+                       src == Factor::SrcAlphaSaturate || dst != Factor::Zero ||
+                       func == Func::Min || func == Func::Max;
+            };
+            const auto& blend = regs.blend_control[cb];
+            const bool blend_reads =
+                blend.enable &&
+                (reads_dst(blend.color_src_factor, blend.color_func, blend.color_dst_factor) ||
+                 (blend.separate_alpha_blend &&
+                  reads_dst(blend.alpha_src_factor, blend.alpha_func, blend.alpha_dst_factor)));
+            target_use =
+                fmt::format("blend {}, mask {:#x}, scissor {}x{}", blend_reads ? "reads" : "off",
+                            regs.color_target_mask.GetMask(cb), regs.screen_scissor.GetWidth(),
+                            regs.screen_scissor.GetHeight());
+            VideoCore::Perf::upload_use = target_use.c_str();
+        }
         VideoCore::Perf::upload_context = "colour target";
         texture_cache.UpdateImage(image_id);
         runtime.SetBackingSamples(image, key.color_samples[cb]);
@@ -1557,6 +1579,11 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
         auto& desc = db_desc.desc;
         const auto htile_address = regs.depth_htile_data_base.GetAddress();
         const u64 uploaded_before = Diag::C::tc_refresh_bytes.load(std::memory_order_relaxed);
+        const auto& depth_ctl = regs.depth_control;
+        VideoCore::Perf::upload_use =
+            depth_ctl.depth_enable && depth_ctl.depth_func != AmdGpu::CompareFunc::Always
+                ? (depth_ctl.stencil_enable ? "depth and stencil tested" : "depth tested")
+                : (depth_ctl.stencil_enable ? "stencil tested" : "not tested");
         const auto& image_view = texture_cache.FindDepthTarget(image_id, desc);
         auto& image = texture_cache.GetImage(image_id);
         const u64 uploaded =

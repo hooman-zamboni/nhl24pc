@@ -122,6 +122,7 @@ public:
         auto& image = image_resources[index];
         image.is_atomic |= desc.is_atomic;
         image.is_written |= desc.is_written;
+        image.is_read |= desc.is_read;
         return index;
     }
 
@@ -235,6 +236,9 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
     const auto inst_info = inst.Flags<IR::TextureInstInfo>();
     const bool is_atomic = IsImageAtomicInstruction(inst);
     const bool is_written = inst.GetOpcode() == IR::Opcode::ImageWrite || is_atomic;
+    const bool is_read = inst.GetOpcode() != IR::Opcode::ImageWrite &&
+                         inst.GetOpcode() != IR::Opcode::ImageQueryDimensions &&
+                         inst.GetOpcode() != IR::Opcode::ImageQueryLod;
     // ImageRead with !is_written gets emitted as OpImageFetch with LOD operand, doesn't
     // need fallback (TODO is this 100% true?)
     const bool needs_mip_storage_fallback =
@@ -245,6 +249,7 @@ void PatchImageSharp(const ResourceDiscovery& resource, Info& info, Descriptors&
         .is_atomic = is_atomic,
         .is_array = bool(inst_info.is_array),
         .is_written = is_written,
+        .is_read = is_read,
         .is_r128 = bool(inst_info.is_r128),
         .post_op = resource.sharps[0].post_op,
     };

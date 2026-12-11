@@ -75,6 +75,7 @@ inline thread_local u32 current_binding = 0xffffffffu;    ///< BindingType being
 inline thread_local const char* inval_source = "?";     ///< who invalidates images from the GPU (trace)
 inline thread_local const char* upload_context =
     "other"; ///< what the image being uploaded is for (diag)
+inline thread_local const char* upload_use = ""; ///< how that first use treats the contents (diag)
 inline std::atomic<u64> draw_index{0};                   ///< draws+dispatches logged so far (trace)
 
 /// Why the texture cache freed an image (per-frame trace).

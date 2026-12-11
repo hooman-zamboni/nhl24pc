@@ -793,6 +793,15 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     auto& src_image = slot_images[image_id];
     auto& new_image = slot_images[new_image_id];
 
+    const bool copy_covers = src_image.info.resources.levels >= new_image.info.resources.levels &&
+                             src_image.info.resources.layers >= new_image.info.resources.layers &&
+                             src_image.info.size.width >= new_image.info.size.width &&
+                             src_image.info.size.height >= new_image.info.size.height &&
+                             src_image.info.size.depth >= new_image.info.size.depth;
+    new_image.diag_dirty_sources |=
+        True(src_image.flags & ImageFlagBits::GpuModified) ? 64u | 128u : 64u;
+    VideoCore::Perf::upload_use = copy_covers ? "then fully overwritten by the GPU copy"
+                                              : "then partly overwritten by the GPU copy";
     VideoCore::Perf::upload_context = "expand";
     RefreshImage(new_image);
     runtime.CopyImage(&src_image, &new_image);
@@ -812,8 +821,11 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     ASSERT(info.guest_address != 0);
 
     SmallVector<ImageId, 8> image_ids;
-    ForEachImageInRegion(info.guest_address, info.guest_size,
-                         [&](ImageId image_id, Image& image) { image_ids.push_back(image_id); });
+    u32 diag_recycled = 0;
+    ForEachImageInRegion(info.guest_address, info.guest_size, [&](ImageId image_id, Image& image) {
+        image_ids.push_back(image_id);
+        diag_recycled |= True(image.flags & ImageFlagBits::GpuModified) ? 64u | 128u : 64u;
+    });
 
     ImageId image_id{};
 
@@ -899,6 +911,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
             ApplyRememberedMips(new_info);
         }
         image_id = slot_images.Insert(instance, runtime, slot_image_views, new_info);
+        slot_images[image_id].diag_dirty_sources |= diag_recycled;
         RegisterImage(image_id);
     }
 
@@ -956,6 +969,9 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc) {
         }
     }
     VideoCore::Perf::upload_context = desc.type == BindingType::Storage ? "storage" : "texture";
+    VideoCore::Perf::upload_use = desc.type != BindingType::Storage ? "sampled"
+                                  : desc.is_read                    ? "shader reads and writes"
+                                                                    : "shader only writes";
     UpdateImage(image_id);
     return image.FindView(desc.view_info);
 }
@@ -1069,6 +1085,7 @@ void TextureCache::DumpImage(ImageId image_id) {
 
 void TextureCache::RefreshImage(Image& image) {
     const char* context = std::exchange(VideoCore::Perf::upload_context, "other");
+    const char* use = std::exchange(VideoCore::Perf::upload_use, "");
     if (False(image.flags & ImageFlagBits::Dirty) || image.info.num_samples > 1) {
         return;
     }
@@ -1157,8 +1174,9 @@ void TextureCache::RefreshImage(Image& image) {
     const u32 dirty_sources = std::exchange(image.diag_dirty_sources, 0u);
     if (image.info.guest_size >= 1_MB && Diag::Enabled()) {
         std::string sources;
-        constexpr std::array<const char*, 6> source_names = {"new",       "cpu-write", "cp-write",
-                                                             "gpu-write", "streamed",  "maybe-cpu"};
+        constexpr std::array<const char*, 8> source_names = {
+            "new",      "cpu-write", "cp-write",      "gpu-write",
+            "streamed", "maybe-cpu", "over-an-image", "over-a-gpu-image"};
         for (u32 i = 0; i < source_names.size(); ++i) {
             if (dirty_sources & (1u << i)) {
                 sources += sources.empty() ? source_names[i] : std::string("+") + source_names[i];
@@ -1169,7 +1187,8 @@ void TextureCache::RefreshImage(Image& image) {
                 fmt::format(" ({} {} KB)", image.diag_gpu_source ? image.diag_gpu_source : "?",
                             image.diag_gpu_size >> 10);
         }
-        Diag::Eventf("upload", "for {}, dirty by {}", context, sources.empty() ? "?" : sources);
+        Diag::Eventf("upload", "for {} [{}], dirty by {}", context, use,
+                     sources.empty() ? "?" : sources);
         Diag::Eventf(
             "upload",
             "f{} {}x{} {} mips {} layers {} @ {:#x}: {} KB, rt {} depth {} "
