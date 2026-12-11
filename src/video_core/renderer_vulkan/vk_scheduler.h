@@ -5,6 +5,7 @@
 
 #include <condition_variable>
 #include <mutex>
+#include <source_location>
 #include <thread>
 #include <queue>
 
@@ -376,7 +377,7 @@ public:
     void BeginRendering(const RenderState& new_state);
 
     /// Ends current rendering scope.
-    void EndRendering();
+    void EndRendering(std::source_location caller = std::source_location::current());
 
     /// Starts a new session.
     void BeginSession();

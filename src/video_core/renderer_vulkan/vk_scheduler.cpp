@@ -16,6 +16,101 @@
 
 namespace Vulkan {
 
+namespace {
+
+// nhlport diagnostics: how often rendering scopes really restart and what ends them, logged
+// about every 300 GPU frames.
+struct RenderScopeStats {
+    struct Site {
+        const char* file;
+        u32 line;
+        u64 count;
+    };
+    u64 begins{};
+    u64 state_changes{};
+    u64 differs[7]{}; // count, size/layers, color view, color layout, color clear, depth view,
+                      // depth layout/clear
+    std::array<Site, 48> sites{};
+    u32 num_sites{};
+    u64 since_frame{};
+
+    void NoteEnd(const std::source_location& caller) {
+        for (u32 i = 0; i < num_sites; ++i) {
+            if (sites[i].line == caller.line() && sites[i].file == caller.file_name()) {
+                ++sites[i].count;
+                return;
+            }
+        }
+        if (num_sites < sites.size()) {
+            sites[num_sites++] = {caller.file_name(), caller.line(), 1};
+        }
+    }
+
+    void NoteStateChange(const RenderState& a, const RenderState& b) {
+        ++state_changes;
+        if (a.num_color_attachments != b.num_color_attachments) {
+            ++differs[0];
+            return;
+        }
+        if (a.width != b.width || a.height != b.height || a.num_layers != b.num_layers) {
+            ++differs[1];
+        }
+        bool view = false, layout = false, clear = false;
+        for (u32 i = 0; i < a.num_color_attachments; ++i) {
+            const auto& x = a.color_attachments[i];
+            const auto& y = b.color_attachments[i];
+            view |= x.image_view != y.image_view;
+            layout |= x.image_layout != y.image_layout;
+            clear |= x.is_clear != y.is_clear || x.clear_value != y.clear_value;
+        }
+        differs[2] += view;
+        differs[3] += layout;
+        differs[4] += clear;
+        const auto& x = a.depth_stencil_attachment;
+        const auto& y = b.depth_stencil_attachment;
+        differs[5] += x.image_view != y.image_view;
+        differs[6] += x.image_layout != y.image_layout || x.is_clear != y.is_clear ||
+                      x.clear_value != y.clear_value;
+    }
+
+    void Report() {
+        const u64 frame = VideoCore::Perf::gpu_frame.load(std::memory_order_relaxed);
+        if (since_frame == 0 || frame < since_frame) {
+            *this = {};
+            since_frame = frame;
+            return;
+        }
+        if (frame < since_frame + 300) {
+            return;
+        }
+        const double frames = double(frame - since_frame);
+        std::sort(sites.begin(), sites.begin() + num_sites,
+                  [](const Site& a, const Site& b) { return a.count > b.count; });
+        std::string ends;
+        for (u32 i = 0; i < std::min<u32>(num_sites, 10); ++i) {
+            std::string_view file{sites[i].file};
+            file = file.substr(file.find_last_of("/\\") + 1);
+            ends += fmt::format("{}{}:{} {:.0f}", i ? ", " : "", file, sites[i].line,
+                                double(sites[i].count) / frames);
+        }
+        const auto per = [&](u64 n) { return double(n) / frames; };
+        Diag::Eventf("renderscope",
+                     "{:.0f} frames, per frame: {:.0f} rendering scopes begun, {:.0f} ended by a "
+                     "different state (attachment count {:.0f}, size {:.0f}, color view {:.0f}, "
+                     "color layout {:.0f}, color clear {:.0f}, depth view {:.0f}, depth "
+                     "layout/clear {:.0f}) | ended by: {}",
+                     frames, per(begins), per(state_changes), per(differs[0]), per(differs[1]),
+                     per(differs[2]), per(differs[3]), per(differs[4]), per(differs[5]),
+                     per(differs[6]), ends);
+        *this = {};
+        since_frame = frame;
+    }
+};
+
+thread_local RenderScopeStats render_scope_stats;
+
+} // Anonymous namespace
+
 std::mutex Scheduler::submit_mutex;
 
 Scheduler::Scheduler(const Instance& instance)
@@ -37,6 +132,14 @@ Scheduler::~Scheduler() {
 void Scheduler::BeginRendering(const RenderState& new_state) {
     if (is_rendering && render_state == new_state) {
         return;
+    }
+    const bool diag = Diag::Enabled();
+    if (diag) {
+        render_scope_stats.Report();
+        ++render_scope_stats.begins;
+        if (is_rendering) {
+            render_scope_stats.NoteStateChange(render_state, new_state);
+        }
     }
     EndRendering();
     is_rendering = true;
@@ -89,9 +192,12 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     CommandBuffer().beginRendering(rendering_info);
 }
 
-void Scheduler::EndRendering() {
+void Scheduler::EndRendering(std::source_location caller) {
     if (!is_rendering) {
         return;
+    }
+    if (Diag::Enabled()) {
+        render_scope_stats.NoteEnd(caller);
     }
     is_rendering = false;
     CommandBuffer().endRendering();
